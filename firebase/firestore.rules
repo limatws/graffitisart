@@ -75,7 +75,8 @@ service cloud.firestore {
     // Reserva de username. O documento usa o username normalizado como ID.
     // Criação exclusiva; renomear/excluir exige fluxo confiável futuro.
     match /usernameRegistry/{username} {
-      allow read: if signedIn();
+      allow get: if signedIn();
+      allow list: if false;
       allow create: if signedIn()
         && validUsername(username)
         && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
