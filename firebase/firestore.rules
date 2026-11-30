@@ -1,0 +1,175 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // CULTURA DE RUA — regras iniciais para ambiente de testes.
+    // Não publicar antes de validar no Firebase Emulator.
+    // Administração usa custom claims emitidas por ambiente confiável.
+    // Nunca conceder papel administrativo via documento editável pelo cliente.
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return signedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return signedIn() && request.auth.token.admin == true;
+    }
+
+    function hasOnly(keys) {
+      return request.resource.data.keys().hasOnly(keys);
+    }
+
+    function validUsername(username) {
+      return username is string
+        && username.matches('^[a-z0-9._]{3,24}$');
+    }
+
+    function validDisplayName(name) {
+      return name is string
+        && name.size() >= 2
+        && name.size() <= 40;
+    }
+
+    // Perfis: leitura somente para membros autenticados.
+    // E-mail e credenciais ficam no Firebase Authentication, não aqui.
+    match /users/{uid} {
+      allow read: if signedIn();
+
+      allow create: if isOwner(uid)
+        && hasOnly([
+          'username', 'displayName', 'avatarUrl', 'bio',
+          'createdAt', 'updatedAt'
+        ])
+        && validUsername(request.resource.data.username)
+        && validDisplayName(request.resource.data.displayName)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && (!('avatarUrl' in request.resource.data)
+          || request.resource.data.avatarUrl is string)
+        && (!('bio' in request.resource.data)
+          || (request.resource.data.bio is string
+            && request.resource.data.bio.size() <= 280));
+
+      allow update: if isOwner(uid)
+        && hasOnly([
+          'username', 'displayName', 'avatarUrl', 'bio',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.username == resource.data.username
+        && request.resource.data.createdAt == resource.data.createdAt
+        && validDisplayName(request.resource.data.displayName)
+        && request.resource.data.updatedAt == request.time
+        && (!('avatarUrl' in request.resource.data)
+          || request.resource.data.avatarUrl is string)
+        && (!('bio' in request.resource.data)
+          || (request.resource.data.bio is string
+            && request.resource.data.bio.size() <= 280));
+
+      allow delete: if isAdmin();
+    }
+
+    // Reserva de username. O documento usa o username normalizado como ID.
+    // Criação exclusiva; renomear/excluir exige fluxo confiável futuro.
+    match /usernameRegistry/{username} {
+      allow read: if signedIn();
+      allow create: if signedIn()
+        && validUsername(username)
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Publicações: somente membros autenticados podem ler conteúdo publicado.
+    match /posts/{postId} {
+      allow read: if signedIn()
+        && (resource.data.visibility == 'published'
+          || resource.data.ownerUid == request.auth.uid
+          || isAdmin());
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'ownerUid', 'text', 'categoryId', 'visibility',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 5000
+        && request.resource.data.categoryId is string
+        && request.resource.data.visibility in ['draft', 'published']
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+
+      allow update: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin())
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.keys().hasOnly([
+          'ownerUid', 'text', 'categoryId', 'visibility',
+          'createdAt', 'updatedAt'
+        ])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() <= 5000
+        && request.resource.data.categoryId is string
+        && request.resource.data.visibility in ['draft', 'published']
+        && request.resource.data.updatedAt == request.time;
+
+      allow delete: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Comentários: leitura para membros; criação em posts publicados.
+    match /comments/{commentId} {
+      allow read: if signedIn();
+
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly([
+          'postId', 'ownerUid', 'text', 'createdAt'
+        ])
+        && request.resource.data.ownerUid == request.auth.uid
+        && request.resource.data.postId is string
+        && exists(/databases/$(database)/documents/posts/$(request.resource.data.postId))
+        && get(/databases/$(database)/documents/posts/$(request.resource.data.postId)).data.visibility == 'published'
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1
+        && request.resource.data.text.size() <= 2000
+        && request.resource.data.createdAt == request.time;
+
+      allow update: if signedIn()
+        && resource.data.ownerUid == request.auth.uid
+        && request.resource.data.ownerUid == resource.data.ownerUid
+        && request.resource.data.postId == resource.data.postId
+        && request.resource.data.createdAt == resource.data.createdAt
+        && request.resource.data.keys().hasOnly([
+          'postId', 'ownerUid', 'text', 'createdAt'
+        ])
+        && request.resource.data.text is string
+        && request.resource.data.text.size() >= 1
+        && request.resource.data.text.size() <= 2000;
+
+      allow delete: if signedIn()
+        && (resource.data.ownerUid == request.auth.uid || isAdmin());
+    }
+
+    // Agenda e categorias: leitura autenticada; escrita apenas para admin.
+    match /events/{eventId} {
+      allow read: if signedIn()
+        && (resource.data.status == 'published' || isAdmin());
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /categories/{categoryId} {
+      allow read: if signedIn();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Negação explícita para qualquer coleção não declarada.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
